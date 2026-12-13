@@ -1,14 +1,47 @@
 #include "persist.h"
+#include <cerrno>
 #include <charconv>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <stdexcept>
 #include <string_view>
 #include <iostream>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 namespace {
 // Metadata without a snapshot keeps the original size and layout.
 constexpr std::streamoff LegacyStateSize = sizeof(uint64_t) * 2 + sizeof(uint32_t);
 constexpr std::streamoff SnapshotStateSize = LegacyStateSize + sizeof(uint64_t) * 2;
+// The next metadata is written here and renamed over the state file.
+constexpr const char* TemporarySuffix = ".tmp";
+
+bool SyncFd(int fd)
+{
+#ifdef F_FULLFSYNC
+    // On macOS fsync does not flush the drive cache; some file systems lack F_FULLFSYNC.
+    if (::fcntl(fd, F_FULLFSYNC) == 0) {
+        return true;
+    }
+    if (errno != ENOTSUP && errno != EINVAL) {
+        return false;
+    }
+#endif
+    return ::fsync(fd) == 0;
+}
+
+// Also for a directory, to make the names in it durable.
+bool SyncPath(const std::string& path)
+{
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    const bool synced = SyncFd(fd);
+    return ::close(fd) == 0 && synced;
+}
 }
 
 TDiskState::TDiskState(const std::string& name, uint32_t id)
@@ -21,7 +54,6 @@ TDiskState::TDiskState(const std::string& name, uint32_t id)
     if (!existing && files.empty()) {
         Entries = Open(Path("entries", 0), true);
         Index = Open(Path("index", 0), true);
-        State = Open(statePath, true);
         Commit();
         return;
     }
@@ -29,22 +61,22 @@ TDiskState::TDiskState(const std::string& name, uint32_t id)
     if (!existing) {
         throw std::runtime_error("Incomplete Raft storage: " + name);
     }
-    State = Open(statePath, false);
+    auto state = Open(statePath, false);
 
-    State.seekg(0, std::ios::end);
-    const auto size = State.tellg();
+    state.seekg(0, std::ios::end);
+    const auto size = state.tellg();
     if (size != LegacyStateSize && size != SnapshotStateSize) {
         throw std::runtime_error("Invalid Raft metadata size: " + statePath);
     }
-    State.seekg(0);
-    if (!State.read(reinterpret_cast<char*>(&LastLogIndex), sizeof(LastLogIndex)) ||
-        !State.read(reinterpret_cast<char*>(&CurrentTerm), sizeof(CurrentTerm)) ||
-        !State.read(reinterpret_cast<char*>(&VotedFor), sizeof(VotedFor)) || CurrentTerm == 0) {
+    state.seekg(0);
+    if (!state.read(reinterpret_cast<char*>(&LastLogIndex), sizeof(LastLogIndex)) ||
+        !state.read(reinterpret_cast<char*>(&CurrentTerm), sizeof(CurrentTerm)) ||
+        !state.read(reinterpret_cast<char*>(&VotedFor), sizeof(VotedFor)) || CurrentTerm == 0) {
         throw std::runtime_error("Invalid Raft metadata: " + statePath);
     }
     if (size == SnapshotStateSize && (
-        !State.read(reinterpret_cast<char*>(&SnapshotIndex), sizeof(SnapshotIndex)) ||
-        !State.read(reinterpret_cast<char*>(&SnapshotTerm), sizeof(SnapshotTerm)) ||
+        !state.read(reinterpret_cast<char*>(&SnapshotIndex), sizeof(SnapshotIndex)) ||
+        !state.read(reinterpret_cast<char*>(&SnapshotTerm), sizeof(SnapshotTerm)) ||
         !SnapshotIndex || SnapshotIndex > LastLogIndex || !SnapshotTerm || SnapshotTerm > CurrentTerm)) {
         throw std::runtime_error("Invalid Raft snapshot metadata: " + statePath);
     }
@@ -89,6 +121,9 @@ TDiskState::TDiskState(const std::string& name, uint32_t id)
             std::filesystem::remove(path, ignored);
         }
     }
+    // Left by a metadata write that a crash interrupted before its rename: never state.
+    std::error_code ignored;
+    std::filesystem::remove(statePath + TemporarySuffix, ignored);
 }
 
 std::string TDiskState::Path(const std::string& kind, uint64_t snapshotIndex) const
@@ -150,6 +185,15 @@ std::fstream TDiskState::Open(const std::string& name, bool create)
     throw std::runtime_error(message);
 }
 
+// A stream has no descriptor: flush it, then fsync the file through its path.
+void TDiskState::Sync(std::fstream& file, const std::string& path, const char* message) const
+{
+    file.flush();
+    if (!file || !SyncPath(path)) {
+        Fail(message);
+    }
+}
+
 TMessageHolder<TMessage> TDiskState::Read() const
 {
     const auto start = Entries.tellg();
@@ -209,6 +253,9 @@ void TDiskState::Append(TMessageHolder<TLogEntry> entry)
     if (!Index.write(reinterpret_cast<const char*>(&offset), sizeof(offset))) {
         Fail("Cannot write Raft log index");
     }
+    // The entry must be on disk before the metadata that counts it.
+    Sync(Entries, Path("entries", SnapshotIndex), "Cannot sync Raft log");
+    Sync(Index, Path("index", SnapshotIndex), "Cannot sync Raft log");
     LastLogTerm = entry->Term;
     ++LastLogIndex;
     Commit();
@@ -233,24 +280,36 @@ TMessageHolder<TLogEntry> TDiskState::Get(int64_t index) const
 
 void TDiskState::Commit()
 {
-    // Publish buffered log data before metadata. Stream flushing alone is not
-    // a power-loss durability protocol; fsync/atomic publication remain TODO.
-    Entries.flush();
-    Index.flush();
-    if (!Entries || !Index) Fail("Cannot flush Raft log");
-    State.seekp(0);
-    if (!State.write(reinterpret_cast<const char*>(&LastLogIndex), sizeof(LastLogIndex)) ||
-        !State.write(reinterpret_cast<const char*>(&CurrentTerm), sizeof(CurrentTerm)) ||
-        !State.write(reinterpret_cast<const char*>(&VotedFor), sizeof(VotedFor))) {
+    // The commit point. A crash leaves either the old or the new metadata: the new copy
+    // is durable before the rename, and the directory sync makes the rename durable.
+    char data[SnapshotStateSize];
+    size_t size = 0;
+    auto put = [&](const auto& value) {
+        std::memcpy(data + size, &value, sizeof(value));
+        size += sizeof(value);
+    };
+    put(LastLogIndex);
+    put(CurrentTerm);
+    put(VotedFor);
+    if (SnapshotIndex) {
+        put(SnapshotIndex);
+        put(SnapshotTerm);
+    }
+    const auto path = Path("state", 0);
+    const auto temporary = path + TemporarySuffix;
+    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd < 0) {
         Fail("Cannot write Raft metadata");
     }
-    if (SnapshotIndex && (
-        !State.write(reinterpret_cast<const char*>(&SnapshotIndex), sizeof(SnapshotIndex)) ||
-        !State.write(reinterpret_cast<const char*>(&SnapshotTerm), sizeof(SnapshotTerm)))) {
+    const bool written = ::write(fd, data, size) == ssize_t(size) && SyncFd(fd);
+    if (::close(fd) != 0 || !written) {
         Fail("Cannot write Raft metadata");
     }
-    State.flush();
-    if (!State) Fail("Cannot flush Raft metadata");
+    const auto directory = std::filesystem::path(path).parent_path();
+    if (std::rename(temporary.c_str(), path.c_str()) != 0 ||
+        !SyncPath(directory.empty() ? "." : directory.string())) {
+        Fail("Cannot publish Raft metadata");
+    }
 }
 
 TMessageHolder<TInstallSnapshotRequest> TDiskState::GetSnapshot() const
@@ -316,10 +375,7 @@ void TDiskState::InstallSnapshot(TMessageHolder<TInstallSnapshotRequest> snapsho
         const auto& record = snapshot.Payload[i];
         image.write(reinterpret_cast<const char*>(record.Mes), record->Len);
     }
-    image.flush();
-    if (!image) {
-        Fail("Cannot write Raft snapshot");
-    }
+    Sync(image, Path("snapshot", index), "Cannot write Raft snapshot");
     auto entries = Open(Path("entries", index), true);
     auto offsets = Open(Path("index", index), true);
     uint64_t offset = 0;
@@ -329,11 +385,8 @@ void TDiskState::InstallSnapshot(TMessageHolder<TInstallSnapshotRequest> snapsho
         offsets.write(reinterpret_cast<const char*>(&offset), sizeof(offset));
         offset += entry->Len;
     }
-    entries.flush();
-    offsets.flush();
-    if (!entries || !offsets) {
-        Fail("Cannot write Raft log");
-    }
+    Sync(entries, Path("entries", index), "Cannot write Raft log");
+    Sync(offsets, Path("index", index), "Cannot write Raft log");
 
     const auto previous = SnapshotIndex;
     Entries = std::move(entries);
@@ -345,8 +398,7 @@ void TDiskState::InstallSnapshot(TMessageHolder<TInstallSnapshotRequest> snapsho
     SnapshotIndex = index;
     SnapshotTerm = term;
     Commit();
-    // An fsync of the new files and the metadata is desirable here: without it a power
-    // loss after the removal below can lose both generations.
+    // The new generation is durable and current: only now may the old one go.
     for (const std::string kind : {"entries", "index", "snapshot"}) {
         std::error_code ignored;
         std::filesystem::remove(Path(kind, previous), ignored);

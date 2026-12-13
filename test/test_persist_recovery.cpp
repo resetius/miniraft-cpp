@@ -380,6 +380,49 @@ TEST(PersistRecovery, incomplete_or_corrupt_compacted_store_is_rejected) {
         ASSERT_NO_FATAL_FAILURE(files.RejectRecovery());
     }
 }
+TEST(PersistRecovery, leftover_temporary_metadata_is_not_read) {
+    TFiles files;
+    files.Seed();
+    // A crash before the rename leaves a newer copy that was never published.
+    const auto temporary = files.Path("state") += ".tmp";
+    fs::copy_file(files.Path("state"), temporary);
+    files.OverwriteAt(temporary, sizeof(uint64_t), uint64_t(9));
+    TDiskState state(files.Name, 1);
+    ASSERT_EQ(state.CurrentTerm, 7);
+    ASSERT_EQ(state.VotedFor, 2);
+    ASSERT_EQ(state.LastLogIndex, 2);
+    ASSERT_FALSE(fs::exists(temporary));
+}
+TEST(PersistRecovery, failed_metadata_publication_keeps_the_old_state) {
+    const std::vector<std::function<void(TDiskState&)>> writes = {
+        [](TDiskState& s) { s.CurrentTerm = 9; s.VotedFor = 3; s.Commit(); },
+        [](TDiskState& s) { AppendTerm(s, 7); },
+        [](TDiskState& s) { s.InstallSnapshot(Image(1, 2, {"a"})); },
+    };
+    for (const auto& write : writes) {
+        TFiles files;
+        files.Seed();
+        const auto temporary = files.Path("state") += ".tmp";
+        {
+            TDiskState state(files.Name, 1);
+            // A directory in the way of the new copy fails the write before the rename.
+            fs::create_directory(temporary);
+            bool rejected = false;
+            try { write(state); } catch (const std::runtime_error&) { rejected = true; }
+            ASSERT_TRUE(rejected);
+        }
+        fs::remove(temporary);
+        TDiskState state(files.Name, 1);
+        ASSERT_EQ(state.CurrentTerm, 7);
+        ASSERT_EQ(state.VotedFor, 2);
+        ASSERT_EQ(state.LastLogIndex, 2);
+        ASSERT_EQ(state.Get(2)->Term, 5);
+        ASSERT_EQ(state.SnapshotIndex, 0);
+        // The generation in the state file is kept, and the unpublished one removed.
+        ASSERT_TRUE(fs::exists(files.Path("entries")));
+        ASSERT_FALSE(fs::exists(files.Path("snapshot", 1)));
+    }
+}
 
 TEST(PersistRecovery, live_storage_failure_is_reported) {
     TFiles files;
