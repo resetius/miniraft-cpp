@@ -26,6 +26,7 @@ struct IState: TStateFields {
     // Append and RemoveLast may be buffered. Commit makes every earlier change (term, vote,
     // log) durable; Raft calls it before any message, acknowledgement or commit count that
     // relies on them. A storage whose Append is already durable stays correct.
+    // A crash before Commit leaves the state of the last Commit, never mixed with later changes.
     virtual void Commit() = 0;
     // The image covering (0, SnapshotIndex], empty without a snapshot.
     virtual TMessageHolder<TInstallSnapshotRequest> GetSnapshot() const = 0;
