@@ -177,7 +177,20 @@ TRaft::TRaft(std::shared_ptr<IState> state, int node, const TNodeDict& nodes)
 
 void TRaft::CheckStorage() const {
     if (StorageFailed) {
-        throw std::runtime_error("Raft storage failed: restart the node");
+        throw TRaftFailed("Raft storage failed: restart the node");
+    }
+}
+
+// Called in a catch block. Memory may be ahead of storage, and a partial write
+// leaves storage unknown: the node stops.
+void TRaft::FailStorage() {
+    StorageFailed = true;
+    try {
+        throw;
+    } catch (const std::exception& ex) {
+        throw TRaftFailed(std::string("Raft storage failed: ") + ex.what());
+    } catch (...) {
+        throw TRaftFailed("Raft storage failed");
     }
 }
 
@@ -186,9 +199,7 @@ void TRaft::Persist(TWrite write) {
     try {
         write();
     } catch (...) {
-        // Memory may be ahead of storage, and a partial write leaves storage unknown.
-        StorageFailed = true;
-        throw;
+        FailStorage();
     }
 }
 
@@ -199,7 +210,7 @@ void TRaft::InstallSnapshot(TMessageHolder<TInstallSnapshotRequest> image) {
     } catch (...) {
         // An image that is not taken can be installed again; a taken one may be missing on disk.
         if (State->SnapshotIndex >= index) {
-            StorageFailed = true;
+            FailStorage();
         }
         throw;
     }

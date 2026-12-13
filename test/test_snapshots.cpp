@@ -625,9 +625,14 @@ TEST(Snapshots, compaction_not_stored_stops_the_node) {
     cluster.Replicate();
     state->AfterInstall = true;
     state->Failed = false;
-    ASSERT_THROW(cluster.Compact(1), std::runtime_error);
-    ASSERT_THROW(cluster[1].Raft->ProcessTimeout(cluster.Now), std::runtime_error);
-    ASSERT_THROW(cluster.Write(1, "3"), std::runtime_error);
+    EXPECT_THROW(cluster.Compact(1), TRaftFailed);
+    // The image may be missing on disk: the leader sends nothing and takes no entries.
+    const auto last = state->LastLogIndex;
+    cluster.Now += std::chrono::seconds(10);
+    EXPECT_THROW(cluster[1].Raft->ProcessTimeout(cluster.Now), TRaftFailed);
+    EXPECT_THROW(cluster.Write(1, "3"), TRaftFailed);
+    EXPECT_TRUE(cluster.Packets.empty());
+    EXPECT_EQ(state->LastLogIndex, last);
 }
 
 TEST(Snapshots, compaction_during_a_transfer_keeps_its_image) {

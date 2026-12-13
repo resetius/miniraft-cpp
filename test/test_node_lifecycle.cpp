@@ -3,6 +3,7 @@
 #include <chrono>
 #include <coroutine>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -361,6 +362,29 @@ TEST(NodeLifecycle, destroy_node_wakes_writer_on_full_socket) {
         loop.Step();
     }
     ASSERT_TRUE(connection.expired());
+}
+
+// The server ends on a failed write of Raft state, so that a supervisor restarts it.
+TEST(NodeLifecycleDeathTest, failed_raft_storage_ends_the_server) {
+    struct TFailingState : TState {
+        void Commit() override {
+            throw std::runtime_error("Cannot write Raft metadata");
+        }
+    };
+    EXPECT_EXIT({
+        NNet::TLoop<NNet::TPoll> loop;
+        NNet::TSocket socket(NNet::TAddress{"127.0.0.1", 8892}, loop.Poller());
+        socket.Bind();
+        socket.Listen();
+        auto raft = std::make_shared<TRaft>(std::make_shared<TFailingState>(), 1, TNodeDict{});
+        TRaftServer<NNet::TSocket> server(loop.Poller(), std::move(socket), raft,
+            std::make_shared<TDummyRsm>(), {}, std::make_shared<TTimeSource>());
+        // The first timer tick starts an election, whose term cannot be stored.
+        server.Serve();
+        for (int i = 0; i < 100; ++i) {
+            loop.Step();
+        }
+    }, testing::ExitedWithCode(EXIT_FAILURE), "Raft storage failed: Cannot write Raft metadata");
 }
 
 } // namespace
