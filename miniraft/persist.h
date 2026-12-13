@@ -6,7 +6,11 @@
 #include <string>
 #include <vector>
 
-// Files: <name>.state.<id> (metadata, the commit point), and <name>.entries.<id>,
+// A demo of how Raft state must be stored: durable before the node answers (fsync,
+// atomic publication of the metadata). In production every application should
+// write its own storage behind IState for its needs.
+// Files: <name>.state.<id> (metadata, the commit point, replaced by renaming
+// <name>.state.<id>.tmp over it), and <name>.entries.<id>,
 // <name>.index.<id> for the log; after a snapshot at index X the log is in
 // <name>.entries.<id>.X, <name>.index.<id>.X and the image in <name>.snapshot.<id>.X.
 struct TDiskState : IState {
@@ -22,6 +26,8 @@ struct TDiskState : IState {
 private:
     [[noreturn]] void Fail(const char* message) const;
     std::fstream Open(const std::string& name, bool create);
+    void Sync(std::fstream& file, const std::string& path, const char* message) const;
+    void SyncDirectory(const char* message) const;
     std::string Path(const std::string& kind, uint64_t snapshotIndex) const;
     std::vector<std::pair<std::string, uint64_t>> Files() const;
     TMessageHolder<TMessage> Read() const;
@@ -31,5 +37,6 @@ private:
     uint32_t Id;
     mutable std::fstream Entries;
     mutable std::fstream Index;
-    std::fstream State;
+    // Appended since the last Commit, which then syncs the log.
+    bool LogChanged = false;
 };

@@ -1,6 +1,7 @@
 #include <chrono>
 #include <coroutine>
 #include <cstdint>
+#include <deque>
 #include <iostream>
 #include <memory>
 #include <functional>
@@ -66,7 +67,8 @@ std::shared_ptr<TRaft> MakeRaft(
     return std::make_shared<TRaft>(std::move(state), 1, nodes);
 }
 
-// Fails every write while Fail is set, after the change in memory, as TDiskState does.
+// Fails every write while Fail is set, after the change in memory. Its Append commits
+// at once, as a storage with a durable Append may.
 struct TFailingState: TState {
     bool Fail = false;
     void Commit() override {
@@ -83,6 +85,35 @@ struct TFailingState: TState {
         Commit();
     }
 };
+
+// Keeps appends buffered until Commit, as IState allows, and logs the calls.
+struct TBufferedState: TState {
+    std::vector<std::string>& Events;
+    uint64_t Durable = 0; // LastLogIndex as of the last Commit
+    explicit TBufferedState(std::vector<std::string>& events)
+        : Events(events)
+    { }
+    void Append(TMessageHolder<TLogEntry> entry) override {
+        TState::Append(std::move(entry));
+        Events.push_back("append");
+    }
+    void Commit() override {
+        Durable = LastLogIndex;
+        Events.push_back("commit");
+    }
+};
+
+// Nothing that goes out may point at or count an entry that Commit has not stored.
+void ExpectStored(const TBufferedState& state, TMessageHolder<TMessage> message) {
+    if (auto append = message.Maybe<TAppendEntriesRequest>()) {
+        EXPECT_LE(append.Cast()->PrevLogIndex + append.Cast()->Nentries, state.Durable);
+        EXPECT_LE(append.Cast()->LeaderCommit, state.Durable);
+    } else if (auto reply = message.Maybe<TAppendEntriesResponse>()) {
+        EXPECT_LE(reply.Cast()->MatchIndex, state.Durable);
+    } else if (auto vote = message.Maybe<TRequestVoteRequest>()) {
+        EXPECT_LE(vote.Cast()->LastLogIndex, state.Durable);
+    }
+}
 
 std::shared_ptr<TRaft> MakeRaft(const std::shared_ptr<TFailingState>& state, const OnSendFunc& sendFunc) {
     TNodeDict nodes;
@@ -810,6 +841,103 @@ TEST(Raft, unstored_entries_stop_the_follower) {
     EXPECT_TRUE(messages.empty());
 }
 
+TEST(Raft, follower_commits_a_batch_once_before_the_reply) {
+    std::vector<std::string> events;
+    auto state = std::make_shared<TBufferedState>(events);
+    TNodeDict nodes;
+    for (uint32_t id : {2, 3}) {
+        nodes[id] = std::make_shared<TFakeNode>([&](auto message) {
+            ExpectStored(*state, message);
+            events.push_back("send");
+        });
+    }
+    TRaft follower(state, 1, nodes);
+    auto ts = std::make_shared<TFakeTimeSource>();
+    auto append = NewHoldedMessage(TMessageEx {.Src = 2, .Dst = 1, .Term = 1},
+        TAppendEntriesRequest {.LeaderId = 2, .Nentries = 3});
+    SetPayload(append, MakeLog({1, 1, 1}));
+    follower.Process(ts->Now(), append);
+    EXPECT_EQ(events, (std::vector<std::string>{"append", "append", "append", "commit", "send"}));
+    // A resent batch changes nothing and needs no Commit.
+    events.clear();
+    follower.Process(ts->Now(), append);
+    EXPECT_EQ(events, (std::vector<std::string>{"send"}));
+}
+
+TEST(Raft, leader_commits_client_entries_once_before_sending) {
+    std::vector<std::string> events;
+    auto state = std::make_shared<TBufferedState>(events);
+    TNodeDict nodes;
+    for (uint32_t id : {2, 3}) {
+        nodes[id] = std::make_shared<TFakeNode>([&](auto message) {
+            ExpectStored(*state, message);
+            events.push_back("send");
+        });
+    }
+    TRaft leader(state, 1, nodes);
+    leader.Become(EState::LEADER);
+    for (int i = 0; i < 3; ++i) {
+        leader.Append(NewHoldedMessage<TLogEntry>());
+    }
+    EXPECT_EQ(events, (std::vector<std::string>{"append", "append", "append"}));
+    leader.ProcessTimeout(TFakeTimeSource().Now());
+    EXPECT_EQ(events, (std::vector<std::string>{"append", "append", "append", "commit", "send", "send"}));
+}
+
+TEST(Raft, nothing_goes_out_on_an_uncommitted_append) {
+    for (uint32_t count : {1, 3}) {
+        std::vector<std::string> events;
+        std::vector<std::shared_ptr<TBufferedState>> states;
+        std::vector<std::shared_ptr<TRaft>> nodes;
+        std::deque<TMessageHolder<TMessage>> packets;
+        for (uint32_t id = 1; id <= count; ++id) {
+            states.push_back(std::make_shared<TBufferedState>(events));
+        }
+        for (uint32_t id = 1; id <= count; ++id) {
+            TNodeDict peers;
+            for (uint32_t dst = 1; dst <= count; ++dst) {
+                if (dst != id) peers[dst] = std::make_shared<TFakeNode>([&, id](auto message) {
+                    ExpectStored(*states[id - 1], message);
+                    packets.push_back(message);
+                });
+            }
+            nodes.push_back(std::make_shared<TRaft>(states[id - 1], id, peers));
+        }
+        ITimeSource::Time now{};
+        auto deliver = [&] {
+            while (!packets.empty()) {
+                auto message = packets.front();
+                packets.pop_front();
+                nodes[message.Cast<TMessageEx>()->Dst - 1]->Process(now, message);
+            }
+            // Nor is an entry counted as committed before it is stored.
+            for (uint32_t i = 0; i < count; ++i) {
+                EXPECT_LE(nodes[i]->GetVolatileState()->CommitIndex, states[i]->Durable);
+            }
+        };
+        auto& leader = nodes[0];
+        now += std::chrono::seconds(10);
+        leader->ProcessTimeout(now);
+        deliver();
+        leader->ProcessTimeout(now);
+        deliver();
+        ASSERT_EQ(leader->CurrentStateName(), EState::LEADER);
+        for (int round = 0; round < 6; ++round) {
+            for (int i = 0; i < 3; ++i) {
+                leader->Append(NewHoldedMessage<TLogEntry>());
+            }
+            if (round % 2) {
+                leader->ApproveRead();
+            }
+            deliver();
+            now += std::chrono::milliseconds(500);
+            leader->ProcessTimeout(now);
+            deliver();
+        }
+        EXPECT_EQ(leader->GetVolatileState()->CommitIndex, leader->GetState()->LastLogIndex);
+    }
+}
+
 TEST(Raft, disk_state) {
     remove("test_disk_state.entries.1");
     remove("test_disk_state.index.1");
@@ -850,6 +978,7 @@ TEST(Raft, disk_state_restore1) {
         state->Append(entry);
     }
     ASSERT_EQ(state->LastLogIndex, 1);
+    state->Commit();
 
     state.reset();
     state = std::make_unique<TDiskState>("test_disk_state_restore1", 1);
