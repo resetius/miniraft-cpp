@@ -1,5 +1,6 @@
 #include <chrono>
 #include <coroutine>
+#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <stdexcept>
@@ -8,6 +9,16 @@
 #include <miniraft/messages.h>
 
 #include "server.h"
+
+namespace {
+
+// Fail-stop: a supervisor restarts the node, which then reloads its state from storage.
+[[noreturn]] void Stop(const TRaftFailed& ex) {
+    std::cerr << "Fatal: " << ex.what() << std::endl;
+    std::exit(EXIT_FAILURE);
+}
+
+} // namespace
 
 template<typename TSocket>
 NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(TSocket socket) {
@@ -34,6 +45,8 @@ NNet::TVoidTask TRaftServer<TSocket>::InboundConnection(TSocket socket) {
             RequestProcessor->ProcessWaiting();
             DrainNodes();
         }
+    } catch (const TRaftFailed& ex) {
+        Stop(ex);
     } catch (const std::exception & ex) {
         std::cerr << "Exception: " << ex.what() << "\n";
     }
@@ -166,6 +179,8 @@ NNet::TVoidTask TRaftServer<TSocket>::Idle() {
             RequestProcessor->CheckStateChange();
             RequestProcessor->ProcessCommitted();
             RequestProcessor->ProcessWaiting();
+        } catch (const TRaftFailed& ex) {
+            Stop(ex);
         } catch (const std::exception& ex) {
             // An escaping exception would end this coroutine and the timer with it.
             // Log and retry on the next tick, e.g. an SQL write that found the database busy.

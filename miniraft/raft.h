@@ -111,6 +111,10 @@ enum class EState: int {
     LEADER = 3,
 };
 
+// After a failed write of Raft state the storage may differ from memory. That write and every
+// later call that sends or acknowledges throw this until a restart reloads the state from storage.
+struct TRaftFailed : std::runtime_error { using std::runtime_error::runtime_error; };
+
 class TRaft {
 public:
     TRaft(std::shared_ptr<IState> state, int node, const TNodeDict& nodes);
@@ -163,6 +167,11 @@ public:
 
 private:
     friend class TRequestProcessor;
+    void CheckStorage() const;
+    [[noreturn]] void FailStorage();
+    template<typename TWrite>
+    void Persist(TWrite write);
+    void InstallSnapshot(TMessageHolder<TInstallSnapshotRequest> image);
     void RestoreAppliedIndex(uint64_t index);
     void Candidate(ITimeSource::Time now, TMessageHolder<TMessage> message);
     void Follower(ITimeSource::Time now, TMessageHolder<TMessage> message);
@@ -194,6 +203,7 @@ private:
     std::shared_ptr<IState> State;
     std::unique_ptr<TVolatileState> VolatileState;
     uint64_t Seqno = 1; // zero is reserved for an unconfirmed read
+    bool StorageFailed = false;
 
     EState StateName;
     uint32_t Seed = 31337;

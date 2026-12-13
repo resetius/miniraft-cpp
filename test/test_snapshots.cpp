@@ -109,6 +109,8 @@ struct TFailingState : TCheckedState {
     bool AfterInstall = false;
     bool LogicError = false;
     bool Failed = false;
+    // Storage after a failed metadata write that did not land.
+    std::shared_ptr<TCheckedState> Stored;
     void Fail(const char* what) {
         Failed = true;
         if (LogicError) {
@@ -119,6 +121,9 @@ struct TFailingState : TCheckedState {
     void InstallSnapshot(TMessageHolder<TInstallSnapshotRequest> snapshot) override {
         if (!AfterInstall && !Failed) {
             Fail("No space left");
+        }
+        if (!Failed) {
+            Stored = std::make_shared<TCheckedState>(*this);
         }
         TState::InstallSnapshot(snapshot);
         if (!Failed) {
@@ -551,10 +556,9 @@ TEST(Snapshots, leader_change_in_the_middle_of_a_transfer) {
 
 // Any exception type is a failure, never a final refusal of the image.
 TEST(Snapshots, storage_failure_reaches_the_embedder_and_is_retried) {
-    for (auto [afterInstall, logicError] : {std::pair{false, false}, {true, false}, {false, true}, {true, true}}) {
+    for (bool logicError : {false, true}) {
         TCluster cluster(3);
         auto state = std::make_shared<TFailingState>();
-        state->AfterInstall = afterInstall;
         state->LogicError = logicError;
         cluster.Start(3, state);
         cluster.Lag();
@@ -567,13 +571,68 @@ TEST(Snapshots, storage_failure_reaches_the_embedder_and_is_retried) {
         for (int i = 0; i < 40; ++i) {
             try { cluster.Step(); } catch (const std::exception&) { ++reported; }
         }
-        // Only the last chunk comes again: it installs the kept image or finds it installed.
+        // Only the last chunk comes again: it installs the kept image.
         ASSERT_EQ(reported, 1);
         ASSERT_EQ(chunks, 4);
         ASSERT_EQ(cluster[3].State->SnapshotIndex, cluster[1].State->SnapshotIndex);
         ASSERT_EQ(cluster[3].Rsm->Restores, 1);
         ASSERT_NO_FATAL_FAILURE(cluster.AssertCaughtUp(1, 3));
     }
+}
+
+// A failure after the image is taken in memory may leave it missing from storage: the
+// follower acknowledges and applies nothing until it restarts from what storage holds.
+TEST(Snapshots, image_not_stored_stops_the_follower) {
+    TCluster cluster(3);
+    auto state = std::make_shared<TFailingState>();
+    state->AfterInstall = true;
+    cluster.Start(3, state);
+    cluster.Lag();
+    int acknowledged = 0;
+    cluster.Drop = [&](TMessageHolder<TMessage> m) {
+        if (IsType(m, EMessageType::INSTALL_SNAPSHOT_RESPONSE)) {
+            acknowledged += m.Cast<TInstallSnapshotResponse>()->MatchIndex != 0;
+        }
+        return false;
+    };
+    int reported = 0;
+    for (int i = 0; i < 40; ++i) {
+        try { cluster.Step(); } catch (const std::exception&) { ++reported; }
+    }
+    ASSERT_TRUE(state->Failed);
+    ASSERT_EQ(acknowledged, 0);
+    ASSERT_EQ(cluster[3].Rsm->Restores, 0);
+    ASSERT_TRUE(reported > 1);
+    cluster.Start(3, state->Stored, cluster[3].Rsm);
+    cluster.Replicate(40);
+    ASSERT_EQ(cluster[3].Rsm->Restores, 1);
+    ASSERT_NO_FATAL_FAILURE(cluster.AssertCaughtUp(1, 3));
+}
+
+TEST(Snapshots, compaction_not_stored_stops_the_node) {
+    TCluster cluster(3);
+    auto state = std::make_shared<TFailingState>();
+    cluster.Start(1, state);
+    ASSERT_NO_FATAL_FAILURE(cluster.Elect(1));
+    cluster.Write(1, "1");
+    cluster.Replicate();
+    // Nothing is taken: compaction can be retried.
+    ASSERT_THROW(cluster.Compact(1), std::runtime_error);
+    ASSERT_EQ(state->SnapshotIndex, 0);
+    cluster.Compact(1);
+    ASSERT_EQ(state->SnapshotIndex, cluster[1].Rsm->LastAppliedIndex);
+    cluster.Write(1, "2");
+    cluster.Replicate();
+    state->AfterInstall = true;
+    state->Failed = false;
+    EXPECT_THROW(cluster.Compact(1), TRaftFailed);
+    // The image may be missing on disk: the leader sends nothing and takes no entries.
+    const auto last = state->LastLogIndex;
+    cluster.Now += std::chrono::seconds(10);
+    EXPECT_THROW(cluster[1].Raft->ProcessTimeout(cluster.Now), TRaftFailed);
+    EXPECT_THROW(cluster.Write(1, "3"), TRaftFailed);
+    EXPECT_TRUE(cluster.Packets.empty());
+    EXPECT_EQ(state->LastLogIndex, last);
 }
 
 TEST(Snapshots, compaction_during_a_transfer_keeps_its_image) {

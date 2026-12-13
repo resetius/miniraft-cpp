@@ -145,7 +145,8 @@ std::fstream TDiskState::Open(const std::string& name, bool create)
 
 [[noreturn]] void TDiskState::Fail(const char* message) const
 {
-    // Report to the embedder; whether a live storage error stops the node is its policy.
+    // Report to the embedder. A failed write also stops TRaft until a restart;
+    // what happens to the process is the embedder's policy.
     throw std::runtime_error(message);
 }
 

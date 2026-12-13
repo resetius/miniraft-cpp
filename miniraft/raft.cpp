@@ -175,6 +175,47 @@ TRaft::TRaft(std::shared_ptr<IState> state, int node, const TNodeDict& nodes)
     VolatileState->CommitIndex = State->SnapshotIndex;
 }
 
+void TRaft::CheckStorage() const {
+    if (StorageFailed) {
+        throw TRaftFailed("Raft storage failed: restart the node");
+    }
+}
+
+// Called in a catch block. Memory may be ahead of storage, and a partial write
+// leaves storage unknown: the node stops.
+void TRaft::FailStorage() {
+    StorageFailed = true;
+    try {
+        throw;
+    } catch (const std::exception& ex) {
+        throw TRaftFailed(std::string("Raft storage failed: ") + ex.what());
+    } catch (...) {
+        throw TRaftFailed("Raft storage failed");
+    }
+}
+
+template<typename TWrite>
+void TRaft::Persist(TWrite write) {
+    try {
+        write();
+    } catch (...) {
+        FailStorage();
+    }
+}
+
+void TRaft::InstallSnapshot(TMessageHolder<TInstallSnapshotRequest> image) {
+    const auto index = image->LastIncludedIndex;
+    try {
+        State->InstallSnapshot(std::move(image));
+    } catch (...) {
+        // An image that is not taken can be installed again; a taken one may be missing on disk.
+        if (State->SnapshotIndex >= index) {
+            FailStorage();
+        }
+        throw;
+    }
+}
+
 void TRaft::OnRequestVote(ITimeSource::Time now, TMessageHolder<TRequestVoteRequest> message) {
     if (message->Term < State->CurrentTerm) {
         auto reply = NewHoldedMessage(
@@ -198,7 +239,7 @@ void TRaft::OnRequestVote(ITimeSource::Time now, TMessageHolder<TRequestVoteRequ
         if (accept) {
             VolatileState->ElectionDue = MakeElection(now);
             State->VotedFor = message->CandidateId;
-            State->Commit();
+            Persist([&] { State->Commit(); });
         }
 
         Nodes[reply->Dst]->Send(std::move(reply));
@@ -252,10 +293,12 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
             }
             // replace or append log entries
             if (State->LogTerm(index) != entry->Term) {
-                while (State->LastLogIndex > index-1) {
-                    State->RemoveLast();
-                }
-                State->Append(entry);
+                Persist([&] {
+                    while (State->LastLogIndex > index-1) {
+                        State->RemoveLast();
+                    }
+                    State->Append(entry);
+                });
             }
         }
 
@@ -389,18 +432,9 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
         snapshot.InitPayload(records.size());
         std::copy(records.begin(), records.end(), snapshot.Payload.get());
     }
-    try {
-        State->InstallSnapshot(snapshot);
-    } catch (...) {
-        // The failure goes to the embedder. The leader resends the last chunk:
-        // then the kept image is installed again, or acknowledged if the storage has it.
-        if (State->SnapshotIndex >= index) {
-            incoming = {};
-            records.clear();
-            VolatileState->CommitIndex = std::max(VolatileState->CommitIndex, State->SnapshotIndex);
-        }
-        throw;
-    }
+    // A failure goes to the embedder. Unless it stops the node, the leader resends
+    // the last chunk and the kept image is installed again.
+    InstallSnapshot(snapshot);
     incoming = {};
     records.clear();
     VolatileState->CommitIndex = std::max(VolatileState->CommitIndex, index);
@@ -576,13 +610,14 @@ void TRaft::Become(EState newStateName) {
 }
 
 void TRaft::Process(ITimeSource::Time now, TMessageHolder<TMessage> message, const std::shared_ptr<INode>& replyTo) {
+    CheckStorage();
     if (!ValidateRpc(message)) return;
     if (message.IsEx()) {
         auto messageEx = message.Cast<TMessageEx>();
         if (messageEx->Term > State->CurrentTerm) {
             State->CurrentTerm = messageEx->Term;
             State->VotedFor = 0;
-            State->Commit();
+            Persist([&] { State->Commit(); });
             StateName = EState::FOLLOWER;
             VolatileState->LeaderId = 0;
             VolatileState->SnapshotTransfers.clear();
@@ -708,6 +743,7 @@ void TRaft::LeaderTimeout(ITimeSource::Time now) {
 }
 
 uint64_t TRaft::ApproveRead() {
+    CheckStorage();
     if (StateName != EState::LEADER) throw std::logic_error("Only a leader can approve a read");
     // Reserve a unique barrier even for a single-node cluster. Every request
     // emitted below is newer than this barrier; old replies cannot satisfy it.
@@ -740,6 +776,7 @@ uint64_t TRaft::NextSeqno() {
 }
 
 void TRaft::ProcessTimeout(ITimeSource::Time now) {
+    CheckStorage();
     if (StateName == EState::CANDIDATE || StateName == EState::FOLLOWER) {
         if (VolatileState->ElectionDue <= now) {
             if (State->CurrentTerm == UINT64_MAX) throw std::overflow_error("Raft term exhausted");
@@ -752,7 +789,7 @@ void TRaft::ProcessTimeout(ITimeSource::Time now) {
             VolatileState = std::move(nextVolatileState);
             State->VotedFor = Id;
             State->CurrentTerm ++;
-            State->Commit();
+            Persist([&] { State->Commit(); });
             Become(EState::CANDIDATE);
         }
     }
@@ -785,7 +822,7 @@ void TRaft::ProcessTimeout(ITimeSource::Time now) {
                 auto empty = NewHoldedMessage<TLogEntry>();
                 empty->Term = State->CurrentTerm;
                 empty->Flags = TLogEntry::EStub;
-                State->Append(std::move(empty));
+                Persist([&] { State->Append(std::move(empty)); });
             }
         }
     }
@@ -808,17 +845,19 @@ ITimeSource::Time TRaft::MakeElection(ITimeSource::Time now) {
 }
 
 uint64_t TRaft::Append(TMessageHolder<TLogEntry> entry) {
+    CheckStorage();
     if (StateName != EState::LEADER) throw std::logic_error("Only a leader can propose log entries");
     if (State->LastLogIndex >= uint64_t(INT64_MAX)) throw std::overflow_error("Raft log index exhausted");
     if (!entry || entry->Type != uint32_t(EMessageType::LOG_ENTRY))
         throw TMessageError("Invalid proposed log entry");
     ValidateMessageHeader(entry->Type, entry->Len);
     entry->Term = State->CurrentTerm;
-    State->Append(std::move(entry));
+    Persist([&] { State->Append(std::move(entry)); });
     return State->LastLogIndex;
 }
 
 void TRaft::Compact(TMessageHolder<TInstallSnapshotRequest> snapshot) {
+    CheckStorage();
     if (!snapshot || (snapshot.PayloadSize && !snapshot.Payload)) {
         throw std::invalid_argument("Invalid snapshot image");
     }
@@ -845,7 +884,7 @@ void TRaft::Compact(TMessageHolder<TInstallSnapshotRequest> snapshot) {
     });
     image.PayloadSize = snapshot.PayloadSize;
     image.Payload = snapshot.Payload;
-    State->InstallSnapshot(std::move(image));
+    InstallSnapshot(std::move(image));
 }
 
 uint32_t TRaft::GetLeaderId() const {
@@ -872,6 +911,7 @@ TRequestProcessor::TRequestProcessor(std::shared_ptr<TRaft> raft, std::shared_pt
 }
 
 void TRequestProcessor::CheckStateChange() {
+    Raft->CheckStorage();
     PruneRequests();
     if (WaitingStateChange.empty()) {
         return;
@@ -1028,6 +1068,7 @@ void TRequestProcessor::OnWriteRequest(TMessageHolder<TCommandRequest> command, 
 }
 
 void TRequestProcessor::OnCommandRequest(TMessageHolder<TCommandRequest> command, const std::shared_ptr<INode>& replyTo) {
+    Raft->CheckStorage();
     Rsm->Validate(command);
     PruneRequests();
     auto flags = command->Flags;
@@ -1062,6 +1103,7 @@ void TRequestProcessor::CleanUp(const std::shared_ptr<INode>& replyTo) {
 }
 
 void TRequestProcessor::ProcessCommitted() {
+    Raft->CheckStorage();
     PruneRequests();
     auto& state = Raft->GetState();
     if (Rsm->LastAppliedIndex < state->SnapshotIndex) {
@@ -1091,6 +1133,7 @@ void TRequestProcessor::ProcessCommitted() {
 }
 
 void TRequestProcessor::ProcessWaiting() {
+    Raft->CheckStorage();
     PruneRequests();
     auto lastApplied = Rsm->LastAppliedIndex;
     while (!Waiting.empty()) {
