@@ -111,6 +111,8 @@ TEST(RpcValidation, old_failure_cannot_regress_new_success) {
 TEST(RpcValidation, duplicate_failure_does_not_repeat_backoff) {
     TFixture fixture;
     fixture.Append(3);
+    // A probe at PrevLogIndex 0 cannot fail: probe the tail as a new leader does.
+    const_cast<TVolatileState*>(fixture.Raft.GetVolatileState())->NextIndex[2] = 2;
     auto request = fixture.Send();
     auto response = fixture.Ack(request->Seqno, 0, false);
     fixture.Raft.Process(fixture.Now, response);

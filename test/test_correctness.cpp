@@ -78,18 +78,22 @@ struct TCluster {
             }
         }
     }
-    TMessageHolder<TMessage> DeliverOne(uint32_t src, uint32_t dst) {
+    TMessageHolder<TMessage> Take(uint32_t src, uint32_t dst) {
         for (auto it = Packets.begin(); it != Packets.end(); ++it) {
             auto ex = it->Cast<TMessageEx>();
             if (ex->Src == src && ex->Dst == dst) {
                 auto message = *it;
                 Packets.erase(it);
-                Nodes.at(dst - 1)->Process(Now, message);
                 return message;
             }
         }
         ADD_FAILURE() << "Expected a queued packet from " << src << " to " << dst;
         throw std::logic_error("no queued packet");
+    }
+    TMessageHolder<TMessage> DeliverOne(uint32_t src, uint32_t dst) {
+        auto message = Take(src, dst);
+        Nodes.at(dst - 1)->Process(Now, message);
+        return message;
     }
     void RoundTrip(uint32_t leader, uint32_t peer, bool duplicate = false) {
         DeliverOne(leader, peer);
@@ -756,26 +760,78 @@ TEST(Correctness, even_cluster_partition_requires_majority) {
     ASSERT_NO_FATAL_FAILURE(cluster.AssertCommittedPrefix());
 }
 
-TEST(Correctness, follower_restarted_without_storage_catches_up) {
+// Issue #75: Seqno restarts with the leader, so a request of its previous run can
+// carry the Seqno of a new RPC. The answer to it must not match that RPC.
+TEST(Correctness, answer_to_an_older_term_does_not_match_a_new_rpc) {
     TCluster cluster(3);
-    ASSERT_NO_FATAL_FAILURE(cluster.Elect(1));
-    for (int i = 0; i < 3; ++i) cluster.Nodes[0]->Append(NewHoldedMessage<TLogEntry>());
+    cluster.Now += std::chrono::seconds(10);
+    cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+    ASSERT_NO_FATAL_FAILURE(cluster.Drain());
+    cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+    auto stale = cluster.Take(1, 2); // the first RPC of term 2 is delayed
     cluster.Replicate(1);
-    const auto last = cluster.Nodes[0]->GetState()->LastLogIndex;
-    const auto committed = cluster.Nodes[0]->GetVolatileState()->CommitIndex;
-    ASSERT_EQ(cluster.Nodes[2]->GetState()->LastLogIndex, last);
-    // Node 3 restarts with an empty in-memory log while node 1 stays leader.
-    TNodeDict peers;
-    for (uint32_t dst : {1u, 2u}) {
-        peers[dst] = std::make_shared<TEndpoint>([&cluster](auto m) { cluster.Packets.push_back(std::move(m)); });
-    }
-    cluster.Nodes[2] = std::make_shared<TRaft>(std::make_shared<TState>(), 3, peers);
-    cluster.Replicate(1);
+    cluster.Restart(1);
+    cluster.Now += std::chrono::seconds(10);
+    cluster.Nodes[0]->ProcessTimeout(cluster.Now);
+    ASSERT_NO_FATAL_FAILURE(cluster.Drain());
+    cluster.Nodes[0]->ProcessTimeout(cluster.Now);
     ASSERT_EQ(cluster.Nodes[0]->CurrentStateName(), EState::LEADER);
-    ASSERT_EQ(cluster.Nodes[2]->GetState()->LastLogIndex, last);
-    ASSERT_EQ(cluster.Nodes[0]->GetVolatileState()->MatchIndex.at(3), last);
-    ASSERT_TRUE(cluster.Nodes[0]->GetVolatileState()->CommitIndex >= committed);
-    ASSERT_NO_FATAL_FAILURE(cluster.AssertCommittedPrefix());
+    auto probe = cluster.Take(1, 2);
+    ASSERT_EQ(probe.Cast<TMessageEx>()->Seqno, stale.Cast<TMessageEx>()->Seqno);
+    // Node 2 rejects the request of term 2; that answer comes first.
+    cluster.Nodes[1]->Process(cluster.Now, stale);
+    cluster.DeliverOne(2, 1);
+    cluster.Nodes[1]->Process(cluster.Now, probe);
+    cluster.DeliverOne(2, 1);
+    const auto* leader = cluster.Nodes[0]->GetVolatileState();
+    ASSERT_EQ(leader->MatchIndex.at(2), 1);
+    ASSERT_EQ(leader->NextIndex.at(2), 2);
+    // The same for a chunk of a snapshot.
+    auto chunk = NewHoldedMessage(TMessageEx {.Src = 1, .Dst = 2, .Term = 2,
+        .Seqno = probe.Cast<TMessageEx>()->Seqno},
+        TInstallSnapshotRequest {.LastIncludedIndex = 1, .LastIncludedTerm = 2, .LeaderId = 1, .Done = 1});
+    cluster.Nodes[1]->Process(cluster.Now, chunk);
+    ASSERT_EQ(cluster.Take(2, 1).Cast<TMessageEx>()->Seqno, 0);
+}
+
+// Issue #76: node 3 fails r before it takes entry 1 and acknowledges s after it,
+// and the answers arrive in the other order.
+TEST(Correctness, reordered_failure_keeps_match_index) {
+    TCluster cluster(3);
+    for (uint32_t id : {1u, 2u}) {
+        auto entry = NewHoldedMessage<TLogEntry>();
+        entry->Term = 1;
+        cluster.Nodes[id - 1]->GetState()->Append(entry);
+    }
+    auto& leader = cluster.Nodes[0];
+    auto& follower = cluster.Nodes[2];
+    cluster.Now += std::chrono::seconds(10);
+    leader->ProcessTimeout(cluster.Now);
+    ASSERT_NO_FATAL_FAILURE(cluster.Drain());
+    // Term 2 with [1:t1, 2:stub]: probes a, s, r to node 3 on three heartbeats.
+    std::vector<TMessageHolder<TMessage>> probes;
+    for (int i = 0; i < 3; ++i) {
+        leader->ProcessTimeout(cluster.Now);
+        probes.push_back(cluster.Take(1, 3));
+        ASSERT_EQ(probes.back().Cast<TAppendEntriesRequest>()->PrevLogIndex, 1);
+        ASSERT_NO_FATAL_FAILURE(cluster.Drain());
+        cluster.Now += TTimeout::Election / 2;
+    }
+    follower->Process(cluster.Now, probes[0]);
+    cluster.DeliverOne(3, 1); // fail(a): NextIndex 1
+    follower->Process(cluster.Now, probes[2]);
+    auto failure = cluster.Take(3, 1); // fail(r) is delayed
+    leader->ProcessTimeout(cluster.Now); // g: PrevLogIndex 0 with entry 1
+    follower->Process(cluster.Now, cluster.Take(1, 3));
+    cluster.Take(3, 1); // ack(g) is delayed too
+    follower->Process(cluster.Now, probes[1]);
+    cluster.DeliverOne(3, 1); // ack(s): MatchIndex 1
+    const auto* progress = leader->GetVolatileState();
+    ASSERT_EQ(progress->MatchIndex.at(3), 1);
+    leader->Process(cluster.Now, failure);
+    ASSERT_EQ(progress->MatchIndex.at(3), 1);
+    ASSERT_EQ(progress->NextIndex.at(3), 2);
+    ASSERT_EQ(progress->BackOff.at(3), 1);
 }
 
 std::shared_ptr<TEchoRsm> RecoverApplication(const TEchoRsm& old) {

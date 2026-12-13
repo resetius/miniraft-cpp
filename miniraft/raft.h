@@ -203,7 +203,7 @@ private:
     int Nservers;
     std::shared_ptr<IState> State;
     std::unique_ptr<TVolatileState> VolatileState;
-    uint64_t Seqno = 1; // zero is reserved for an unconfirmed read
+    uint64_t Seqno = 1; // zero is reserved for an unconfirmed read and answers to older terms
     bool StorageFailed = false;
     bool UnpublishedAppends = false;
 

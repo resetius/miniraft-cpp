@@ -265,12 +265,13 @@ void TRaft::OnRequestVote(TMessageHolder<TRequestVoteResponse> message) {
 
 void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntriesRequest> message) {
     if (message->Term < State->CurrentTerm) {
+        // Seqno restarts with the sender, so the answer to an older term carries only
+        // the term: a Seqno could match an RPC of the sender's next run.
         auto reply = NewHoldedMessage(
             TMessageEx {
                 .Src = Id,
                 .Dst = message->Src,
                 .Term = State->CurrentTerm,
-                .Seqno = message->Seqno,
             },
             TAppendEntriesResponse {
                 .MatchIndex = 0,
@@ -349,7 +350,9 @@ void TRaft::OnAppendEntries(TMessageHolder<TAppendEntriesResponse> message) {
     });
     if (request == requests.end() ||
         (message->Success && message->MatchIndex != request->LastIndex)) return;
-    const auto rpc = *request;
+    // A follower keeps what it acknowledged (stable storage), so a failure at or below
+    // MatchIndex answers its log from before that acknowledgement: it changes nothing.
+    if (!message->Success && request->PrevIndex <= VolatileState->MatchIndex[nodeId]) return;
     // A newer response supersedes older RPCs. Reordered/duplicate failures
     // must not undo progress or repeatedly increase backoff.
     requests.erase(requests.begin(), std::next(request));
@@ -367,12 +370,6 @@ void TRaft::OnAppendEntries(TMessageHolder<TAppendEntriesResponse> message) {
             .SetBackOff(nodeId, 1)
             .CommitAdvance(Nservers, *State);
     } else {
-        if (rpc.PrevIndex <= VolatileState->MatchIndex[nodeId]) {
-            // The follower lost an entry it acknowledged in this term, so it
-            // restarted without stable storage: forget its progress to let the
-            // backoff reach its log. CommitIndex never moves back.
-            VolatileState->MatchIndex[nodeId] = 0;
-        }
         auto backOff = std::max(VolatileState->BackOff[nodeId], 1);
         auto nextIndex = VolatileState->NextIndex[nodeId] > backOff
             ? VolatileState->NextIndex[nodeId] - backOff
@@ -392,7 +389,10 @@ void TRaft::OnInstallSnapshot(ITimeSource::Time now, TMessageHolder<TInstallSnap
             TInstallSnapshotResponse {.MatchIndex = matchIndex, .Offset = offset}));
     };
     if (message->Term < State->CurrentTerm) {
-        reply(0, 0);
+        // Only the term, as for AppendEntries.
+        Nodes[message->Src]->Send(NewHoldedMessage(
+            TMessageEx {.Src = Id, .Dst = message->Src, .Term = State->CurrentTerm},
+            TInstallSnapshotResponse {}));
         return;
     }
 
