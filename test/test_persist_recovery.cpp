@@ -36,6 +36,7 @@ struct TFiles {
             entry->Term = term;
             state.Append(entry);
         }
+        state.Commit();
     }
     template<class T> void Overwrite(const std::string& kind, uint64_t offset, T value) {
         OverwriteAt(Path(kind), offset, value);
@@ -162,6 +163,7 @@ TEST(PersistRecovery, truncate_updates_last_term_and_restarts) {
         auto entry = NewHoldedMessage<TLogEntry>();
         entry->Term = 7;
         state.Append(entry);
+        state.Commit();
         ASSERT_EQ(state.Get(1)->Term, 7);
     }
     TDiskState recovered(files.Name, 1);
@@ -217,6 +219,7 @@ TEST(PersistRecovery, equal_and_skipped_terms_and_full_width_current_term_recove
             entry->Term = term;
             state.Append(entry);
         }
+        state.Commit();
     }
     TDiskState recovered(files.Name, 1);
     ASSERT_TRUE(recovered.CurrentTerm == UINT64_MAX);
@@ -396,7 +399,7 @@ TEST(PersistRecovery, leftover_temporary_metadata_is_not_read) {
 TEST(PersistRecovery, failed_metadata_publication_keeps_the_old_state) {
     const std::vector<std::function<void(TDiskState&)>> writes = {
         [](TDiskState& s) { s.CurrentTerm = 9; s.VotedFor = 3; s.Commit(); },
-        [](TDiskState& s) { AppendTerm(s, 7); },
+        [](TDiskState& s) { AppendTerm(s, 7); s.Commit(); },
         [](TDiskState& s) { s.InstallSnapshot(Image(1, 2, {"a"})); },
     };
     for (const auto& write : writes) {
@@ -422,6 +425,29 @@ TEST(PersistRecovery, failed_metadata_publication_keeps_the_old_state) {
         ASSERT_TRUE(fs::exists(files.Path("entries")));
         ASSERT_FALSE(fs::exists(files.Path("snapshot", 1)));
     }
+}
+TEST(PersistRecovery, crash_before_commit_keeps_the_committed_log) {
+    TFiles files;
+    files.Seed();
+    // Without a Commit the new entry is not counted, and the committed ones are intact.
+    { TDiskState state(files.Name, 1); AppendTerm(state, 7); }
+    {
+        TDiskState state(files.Name, 1);
+        ASSERT_EQ(state.LastLogIndex, 2);
+        ASSERT_EQ(state.Get(2)->Term, 5);
+        // The removal is stored at once, so the append that overwrites the removed
+        // entry in place cannot leave a log that mixes the two.
+        state.RemoveLast();
+        AppendTerm(state, 7);
+    }
+    TDiskState state(files.Name, 1);
+    ASSERT_EQ(state.LastLogIndex, 1);
+    ASSERT_EQ(state.Get(1)->Term, 2);
+    AppendTerm(state, 7);
+    state.Commit();
+    TDiskState recovered(files.Name, 1);
+    ASSERT_EQ(recovered.LastLogIndex, 2);
+    ASSERT_EQ(recovered.Get(2)->Term, 7);
 }
 
 TEST(PersistRecovery, live_storage_failure_is_reported) {

@@ -54,6 +54,7 @@ TDiskState::TDiskState(const std::string& name, uint32_t id)
     if (!existing && files.empty()) {
         Entries = Open(Path("entries", 0), true);
         Index = Open(Path("index", 0), true);
+        SyncDirectory("Cannot create Raft storage");
         Commit();
         return;
     }
@@ -113,6 +114,9 @@ TDiskState::TDiskState(const std::string& name, uint32_t id)
         LastLogTerm = entry->Term;
     }
     GetSnapshot(); // validates the image against the metadata
+    // A restart can follow a rename whose directory sync failed or never ran: make the
+    // state durable before acting on it.
+    SyncDirectory("Cannot sync Raft storage");
 
     // Left by a snapshot publication that a crash interrupted before or after its commit.
     for (const auto& [path, snapshotIndex] : files) {
@@ -194,6 +198,15 @@ void TDiskState::Sync(std::fstream& file, const std::string& path, const char* m
     }
 }
 
+// Names created or renamed in the directory are durable only after this.
+void TDiskState::SyncDirectory(const char* message) const
+{
+    const auto directory = std::filesystem::path(Path("state", 0)).parent_path();
+    if (!SyncPath(directory.empty() ? "." : directory.string())) {
+        Fail(message);
+    }
+}
+
 TMessageHolder<TMessage> TDiskState::Read() const
 {
     const auto start = Entries.tellg();
@@ -235,6 +248,8 @@ void TDiskState::RemoveLast()
         const auto previousTerm = LastLogIndex - 1 == SnapshotIndex ? SnapshotTerm : Get(LastLogIndex - 1)->Term;
         --LastLogIndex;
         LastLogTerm = previousTerm;
+        // Not buffered: the next Append overwrites the removed entry in place, so the
+        // metadata on disk must stop counting it first, or a crash could mix two logs.
         Commit();
     }
 }
@@ -253,12 +268,10 @@ void TDiskState::Append(TMessageHolder<TLogEntry> entry)
     if (!Index.write(reinterpret_cast<const char*>(&offset), sizeof(offset))) {
         Fail("Cannot write Raft log index");
     }
-    // The entry must be on disk before the metadata that counts it.
-    Sync(Entries, Path("entries", SnapshotIndex), "Cannot sync Raft log");
-    Sync(Index, Path("index", SnapshotIndex), "Cannot sync Raft log");
+    // Buffered until Commit.
+    LogChanged = true;
     LastLogTerm = entry->Term;
     ++LastLogIndex;
-    Commit();
 }
 
 TMessageHolder<TLogEntry> TDiskState::Get(int64_t index) const
@@ -280,6 +293,12 @@ TMessageHolder<TLogEntry> TDiskState::Get(int64_t index) const
 
 void TDiskState::Commit()
 {
+    // The log before the metadata that counts it.
+    if (LogChanged) {
+        Sync(Entries, Path("entries", SnapshotIndex), "Cannot sync Raft log");
+        Sync(Index, Path("index", SnapshotIndex), "Cannot sync Raft log");
+        LogChanged = false;
+    }
     // The commit point. A crash leaves either the old or the new metadata: the new copy
     // is durable before the rename, and the directory sync makes the rename durable.
     char data[SnapshotStateSize];
@@ -305,11 +324,10 @@ void TDiskState::Commit()
     if (::close(fd) != 0 || !written) {
         Fail("Cannot write Raft metadata");
     }
-    const auto directory = std::filesystem::path(path).parent_path();
-    if (std::rename(temporary.c_str(), path.c_str()) != 0 ||
-        !SyncPath(directory.empty() ? "." : directory.string())) {
+    if (std::rename(temporary.c_str(), path.c_str()) != 0) {
         Fail("Cannot publish Raft metadata");
     }
+    SyncDirectory("Cannot publish Raft metadata");
 }
 
 TMessageHolder<TInstallSnapshotRequest> TDiskState::GetSnapshot() const
@@ -387,6 +405,7 @@ void TDiskState::InstallSnapshot(TMessageHolder<TInstallSnapshotRequest> snapsho
     }
     Sync(entries, Path("entries", index), "Cannot write Raft log");
     Sync(offsets, Path("index", index), "Cannot write Raft log");
+    SyncDirectory("Cannot write Raft log");
 
     const auto previous = SnapshotIndex;
     Entries = std::move(entries);

@@ -23,11 +23,14 @@ struct IState: TStateFields {
     virtual void Append(TMessageHolder<TLogEntry>) = 0;
     // index starts from 1, entries up to SnapshotIndex are gone
     virtual TMessageHolder<TLogEntry> Get(int64_t index) const = 0;
+    // Append and RemoveLast may be buffered. Commit makes every earlier change (term, vote,
+    // log) durable; Raft calls it before any message, acknowledgement or commit count that
+    // relies on them. A storage whose Append is already durable stays correct.
     virtual void Commit() = 0;
     // The image covering (0, SnapshotIndex], empty without a snapshot.
     virtual TMessageHolder<TInstallSnapshotRequest> GetSnapshot() const = 0;
-    // Publishes an image with LastIncludedIndex > SnapshotIndex atomically: the entries
-    // it covers are dropped, the later ones stay only if the entry at it has its term.
+    // Publishes an image with LastIncludedIndex > SnapshotIndex atomically and durably:
+    // the entries it covers are dropped, the later ones stay only if the entry at it has its term.
     // Any exception is a storage failure that reaches the embedder. If SnapshotIndex has not
     // moved, nothing is published and the leader resends the last chunk; otherwise Raft stops.
     virtual void InstallSnapshot(TMessageHolder<TInstallSnapshotRequest> snapshot) = 0;

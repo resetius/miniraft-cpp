@@ -171,6 +171,7 @@ private:
     [[noreturn]] void FailStorage();
     template<typename TWrite>
     void Persist(TWrite write);
+    void Publish();
     void InstallSnapshot(TMessageHolder<TInstallSnapshotRequest> image);
     void RestoreAppliedIndex(uint64_t index);
     void Candidate(ITimeSource::Time now, TMessageHolder<TMessage> message);
@@ -204,6 +205,7 @@ private:
     std::unique_ptr<TVolatileState> VolatileState;
     uint64_t Seqno = 1; // zero is reserved for an unconfirmed read
     bool StorageFailed = false;
+    bool UnpublishedAppends = false;
 
     EState StateName;
     uint32_t Seed = 31337;

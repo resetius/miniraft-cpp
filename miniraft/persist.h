@@ -27,6 +27,7 @@ private:
     [[noreturn]] void Fail(const char* message) const;
     std::fstream Open(const std::string& name, bool create);
     void Sync(std::fstream& file, const std::string& path, const char* message) const;
+    void SyncDirectory(const char* message) const;
     std::string Path(const std::string& kind, uint64_t snapshotIndex) const;
     std::vector<std::pair<std::string, uint64_t>> Files() const;
     TMessageHolder<TMessage> Read() const;
@@ -36,4 +37,6 @@ private:
     uint32_t Id;
     mutable std::fstream Entries;
     mutable std::fstream Index;
+    // Appended since the last Commit, which then syncs the log.
+    bool LogChanged = false;
 };

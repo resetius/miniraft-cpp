@@ -203,6 +203,15 @@ void TRaft::Persist(TWrite write) {
     }
 }
 
+// The leader's own appends are buffered until it sends its log. Followers acknowledge only
+// what they were sent, so CommitAdvance never counts an unpublished copy with peers.
+void TRaft::Publish() {
+    if (UnpublishedAppends) {
+        Persist([&] { State->Commit(); });
+        UnpublishedAppends = false;
+    }
+}
+
 void TRaft::InstallSnapshot(TMessageHolder<TInstallSnapshotRequest> image) {
     const auto index = image->LastIncludedIndex;
     try {
@@ -284,23 +293,29 @@ void TRaft::OnAppendEntries(ITimeSource::Time now, TMessageHolder<TAppendEntries
     {
         success = true;
         auto index = message->PrevLogIndex;
-        for (uint32_t i = 0 ; i < message.PayloadSize; i++) {
-            auto& data = message.Payload[i];
-            auto entry = data.Cast<TLogEntry>();
-            index++;
-            if (index <= snapshotIndex) {
-                continue;
-            }
-            // replace or append log entries
-            if (State->LogTerm(index) != entry->Term) {
-                Persist([&] {
+        // The whole batch, then one Commit before the reply acknowledges it.
+        Persist([&] {
+            bool changed = false;
+            for (uint32_t i = 0 ; i < message.PayloadSize; i++) {
+                auto& data = message.Payload[i];
+                auto entry = data.Cast<TLogEntry>();
+                index++;
+                if (index <= snapshotIndex) {
+                    continue;
+                }
+                // replace or append log entries
+                if (State->LogTerm(index) != entry->Term) {
                     while (State->LastLogIndex > index-1) {
                         State->RemoveLast();
                     }
                     State->Append(entry);
-                });
+                    changed = true;
+                }
             }
-        }
+            if (changed) {
+                State->Commit();
+            }
+        });
 
         matchIndex = index;
         commitIndex = std::max(commitIndex, std::min(message->LeaderCommit, matchIndex));
@@ -486,6 +501,7 @@ TMessageHolder<TRequestVoteRequest> TRaft::CreateVote(uint32_t nodeId) {
 }
 
 TMessageHolder<TAppendEntriesRequest> TRaft::CreateAppendEntries(uint32_t nodeId) {
+    Publish(); // the request carries the log or points at it
     int batchSize = std::max(1, VolatileState->BatchSize[nodeId]);
     auto prevIndex = VolatileState->NextIndex[nodeId] - 1;
     auto lastIndex = std::min<uint64_t>(prevIndex+batchSize, State->LastLogIndex);
@@ -738,6 +754,7 @@ void TRaft::LeaderTimeout(ITimeSource::Time now) {
     }
 
     if (Nservers == 1) {
+        Publish();
         VolatileState->CommitAdvance(Nservers, *State);
     }
 }
@@ -823,6 +840,7 @@ void TRaft::ProcessTimeout(ITimeSource::Time now) {
                 empty->Term = State->CurrentTerm;
                 empty->Flags = TLogEntry::EStub;
                 Persist([&] { State->Append(std::move(empty)); });
+                UnpublishedAppends = true;
             }
         }
     }
@@ -853,6 +871,7 @@ uint64_t TRaft::Append(TMessageHolder<TLogEntry> entry) {
     ValidateMessageHeader(entry->Type, entry->Len);
     entry->Term = State->CurrentTerm;
     Persist([&] { State->Append(std::move(entry)); });
+    UnpublishedAppends = true;
     return State->LastLogIndex;
 }
 
