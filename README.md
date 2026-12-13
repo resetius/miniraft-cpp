@@ -133,6 +133,9 @@ To start the KV store servers, use:
 ```
 With `--compact N` a server compacts its log after every N applied entries; a server
 that falls behind the compacted log receives a snapshot of the store from the leader.
+Without `--persist` (and always in `./server`) a node keeps its Raft state in memory.
+Do not restart such a node under the same id: it may vote twice in a term or lose
+committed entries (Ongaro's thesis, section 3.8). Use `--persist` for nodes that restart.
 
 #### Client Mode
 
