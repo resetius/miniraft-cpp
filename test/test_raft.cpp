@@ -66,6 +66,32 @@ std::shared_ptr<TRaft> MakeRaft(
     return std::make_shared<TRaft>(std::move(state), 1, nodes);
 }
 
+// Fails every write while Fail is set, after the change in memory, as TDiskState does.
+struct TFailingState: TState {
+    bool Fail = false;
+    void Commit() override {
+        if (Fail) {
+            throw std::runtime_error("Cannot write Raft metadata");
+        }
+    }
+    void Append(TMessageHolder<TLogEntry> entry) override {
+        TState::Append(std::move(entry));
+        Commit();
+    }
+    void RemoveLast() override {
+        TState::RemoveLast();
+        Commit();
+    }
+};
+
+std::shared_ptr<TRaft> MakeRaft(const std::shared_ptr<TFailingState>& state, const OnSendFunc& sendFunc) {
+    TNodeDict nodes;
+    for (int i = 2; i <= 3; i++) {
+        nodes[i] = std::make_shared<TFakeNode>(sendFunc);
+    }
+    return std::make_shared<TRaft>(state, 1, nodes);
+}
+
 template<typename T=TMessage>
 std::vector<TMessageHolder<T>> MakeLog(const std::vector<uint64_t>& terms) {
     std::vector<TMessageHolder<T>> entries;
@@ -659,6 +685,120 @@ TEST(Raft, leader_heartbeat) {
     ASSERT_TRUE((req0->Dst == 2 && req1->Dst == 3) || (req0->Dst == 3 && req1->Dst == 2));
     ASSERT_EQ(req0->Nentries, 0);
     ASSERT_EQ(req1->Nentries, 0);
+}
+
+// After a failed write the node stops, even once storage works again: a restart
+// must reload the state, so nothing goes out on what may not be stored.
+TEST(Raft, unstored_newer_term_stops_the_leader) {
+    std::vector<TMessageHolder<TMessage>> messages;
+    auto onSend = [&](auto message) {
+        messages.emplace_back(std::move(message));
+    };
+    auto ts = std::make_shared<TFakeTimeSource>();
+    auto state = std::make_shared<TFailingState>();
+    auto raft = MakeRaft(state, onSend);
+    TRequestProcessor processor(raft, std::make_shared<TDummyRsm>(), {});
+    raft->Become(EState::LEADER);
+    state->Fail = true;
+    auto vote = NewHoldedMessage(TMessageEx {.Src = 2, .Dst = 1, .Term = 2}, TRequestVoteRequest {.CandidateId = 2});
+    ASSERT_THROW(raft->Process(ts->Now(), vote), std::runtime_error);
+    state->Fail = false;
+    // Neither heartbeats nor client entries or reads in a term it has not stored.
+    ASSERT_THROW(raft->ProcessTimeout(ts->Now()), std::runtime_error);
+    ASSERT_THROW(raft->Append(NewHoldedMessage<TLogEntry>()), std::runtime_error);
+    auto read = NewHoldedMessage<TCommandRequest>(sizeof(TCommandRequest) + sizeof(int64_t));
+    ASSERT_THROW(processor.OnCommandRequest(read, std::make_shared<TFakeNode>(onSend)), std::runtime_error);
+    ASSERT_THROW(processor.ProcessWaiting(), std::runtime_error);
+    ASSERT_TRUE(messages.empty());
+}
+
+TEST(Raft, unstored_election_term_stops_the_candidate) {
+    std::vector<TMessageHolder<TMessage>> messages;
+    auto onSend = [&](auto message) {
+        messages.emplace_back(std::move(message));
+    };
+    auto ts = std::make_shared<TFakeTimeSource>();
+    auto state = std::make_shared<TFailingState>();
+    auto raft = MakeRaft(state, onSend);
+    raft->Become(EState::CANDIDATE);
+    state->Fail = true;
+    ASSERT_THROW(raft->ProcessTimeout(ts->Now()), std::runtime_error);
+    state->Fail = false;
+    // No vote requests in the new term.
+    ASSERT_THROW(raft->ProcessTimeout(ts->Now()), std::runtime_error);
+    ASSERT_TRUE(messages.empty());
+}
+
+TEST(Raft, unstored_vote_stops_the_follower) {
+    std::vector<TMessageHolder<TMessage>> messages;
+    auto onSend = [&](auto message) {
+        messages.emplace_back(std::move(message));
+    };
+    auto ts = std::make_shared<TFakeTimeSource>();
+    auto state = std::make_shared<TFailingState>();
+    auto raft = MakeRaft(state, onSend);
+    auto vote = NewHoldedMessage(TMessageEx {.Src = 2, .Dst = 1, .Term = 1}, TRequestVoteRequest {.CandidateId = 2});
+    state->Fail = true;
+    ASSERT_THROW(raft->Process(ts->Now(), vote), std::runtime_error);
+    state->Fail = false;
+    ASSERT_THROW(raft->Process(ts->Now(), vote), std::runtime_error);
+    ASSERT_TRUE(messages.empty());
+}
+
+TEST(Raft, unstored_first_entry_stops_the_new_leader) {
+    std::vector<TMessageHolder<TMessage>> messages;
+    auto onSend = [&](auto message) {
+        messages.emplace_back(std::move(message));
+    };
+    auto ts = std::make_shared<TFakeTimeSource>();
+    auto state = std::make_shared<TFailingState>();
+    auto raft = MakeRaft(state, onSend);
+    raft->Become(EState::CANDIDATE);
+    raft->ProcessTimeout(ts->Now());
+    messages.clear();
+    raft->Process(ts->Now(), NewHoldedMessage(TMessageEx {.Src = 2, .Dst = 1, .Term = 2},
+        TRequestVoteResponse {.VoteGranted = true}));
+    state->Fail = true;
+    ASSERT_THROW(raft->ProcessTimeout(ts->Now()), std::runtime_error);
+    state->Fail = false;
+    // The leader's own copy of the stub entry is not stored: it is neither sent nor counted.
+    ASSERT_THROW(raft->ProcessTimeout(ts->Now()), std::runtime_error);
+    ASSERT_TRUE(messages.empty());
+}
+
+TEST(Raft, unstored_entry_stops_the_leader) {
+    std::vector<TMessageHolder<TMessage>> messages;
+    auto onSend = [&](auto message) {
+        messages.emplace_back(std::move(message));
+    };
+    auto ts = std::make_shared<TFakeTimeSource>();
+    auto state = std::make_shared<TFailingState>();
+    auto raft = MakeRaft(state, onSend);
+    raft->Become(EState::LEADER);
+    state->Fail = true;
+    ASSERT_THROW(raft->Append(NewHoldedMessage<TLogEntry>()), std::runtime_error);
+    state->Fail = false;
+    ASSERT_THROW(raft->ProcessTimeout(ts->Now()), std::runtime_error);
+    ASSERT_TRUE(messages.empty());
+}
+
+TEST(Raft, unstored_entries_stop_the_follower) {
+    std::vector<TMessageHolder<TMessage>> messages;
+    auto onSend = [&](auto message) {
+        messages.emplace_back(std::move(message));
+    };
+    auto ts = std::make_shared<TFakeTimeSource>();
+    auto state = std::make_shared<TFailingState>();
+    auto raft = MakeRaft(state, onSend);
+    auto append = NewHoldedMessage(TMessageEx {.Src = 2, .Dst = 1, .Term = 1},
+        TAppendEntriesRequest {.LeaderId = 2, .Nentries = 1});
+    SetPayload(append, MakeLog({1}));
+    state->Fail = true;
+    ASSERT_THROW(raft->Process(ts->Now(), append), std::runtime_error);
+    state->Fail = false;
+    // The leader resends the entries: the follower must not acknowledge its unstored copy.
+    ASSERT_THROW(raft->Process(ts->Now(), append), std::runtime_error);
+    ASSERT_TRUE(messages.empty());
 }
 
 TEST(Raft, disk_state) {

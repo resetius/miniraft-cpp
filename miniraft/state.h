@@ -16,6 +16,8 @@ struct TStateFields {
     bool operator==(const TStateFields& other) const = default;
 };
 
+// A write that throws leaves the stored state unknown: Raft stops until a restart,
+// except for the InstallSnapshot failures described below.
 struct IState: TStateFields {
     virtual void RemoveLast() = 0;
     virtual void Append(TMessageHolder<TLogEntry>) = 0;
@@ -26,7 +28,8 @@ struct IState: TStateFields {
     virtual TMessageHolder<TInstallSnapshotRequest> GetSnapshot() const = 0;
     // Publishes an image with LastIncludedIndex > SnapshotIndex atomically: the entries
     // it covers are dropped, the later ones stay only if the entry at it has its term.
-    // Any exception is a storage failure: it reaches the embedder and the leader resends the last chunk.
+    // Any exception is a storage failure that reaches the embedder. If SnapshotIndex has not
+    // moved, nothing is published and the leader resends the last chunk; otherwise Raft stops.
     virtual void InstallSnapshot(TMessageHolder<TInstallSnapshotRequest> snapshot) = 0;
     virtual ~IState() = default;
 

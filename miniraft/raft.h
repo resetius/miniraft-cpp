@@ -115,6 +115,8 @@ class TRaft {
 public:
     TRaft(std::shared_ptr<IState> state, int node, const TNodeDict& nodes);
 
+    // After a failed write of Raft state the storage may differ from memory: every call
+    // that sends or acknowledges throws until a restart reloads the state from storage.
     void Process(ITimeSource::Time now, TMessageHolder<TMessage> message, const std::shared_ptr<INode>& replyTo = {});
     void ProcessTimeout(ITimeSource::Time now);
 
@@ -163,6 +165,10 @@ public:
 
 private:
     friend class TRequestProcessor;
+    void CheckStorage() const;
+    template<typename TWrite>
+    void Persist(TWrite write);
+    void InstallSnapshot(TMessageHolder<TInstallSnapshotRequest> image);
     void RestoreAppliedIndex(uint64_t index);
     void Candidate(ITimeSource::Time now, TMessageHolder<TMessage> message);
     void Follower(ITimeSource::Time now, TMessageHolder<TMessage> message);
@@ -194,6 +200,7 @@ private:
     std::shared_ptr<IState> State;
     std::unique_ptr<TVolatileState> VolatileState;
     uint64_t Seqno = 1; // zero is reserved for an unconfirmed read
+    bool StorageFailed = false;
 
     EState StateName;
     uint32_t Seed = 31337;
