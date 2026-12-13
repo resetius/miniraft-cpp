@@ -6,6 +6,9 @@
 #include <string>
 #include <vector>
 
+// A demo of how Raft state must be stored: durable before the node answers (fsync,
+// atomic publication of the metadata). In production every application should
+// write its own storage behind IState for its needs.
 // Files: <name>.state.<id> (metadata, the commit point, replaced by renaming
 // <name>.state.<id>.tmp over it), and <name>.entries.<id>,
 // <name>.index.<id> for the log; after a snapshot at index X the log is in
